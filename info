@@ -1,1 +1,676 @@
 The BPM calibration process has three reference points that build on each other. First, the micrometer is zeroed — the wire is moved until the laser micrometer reads exactly 0.000 mm, and the Zaber stage position at that moment is recorded. This just ties the micrometer's internal ruler to the stage's coordinate system so they can cross-check each other later. Second, the mechanical center is found by jogging the stages until the wire looks visually centered in the BPM aperture under the microscope — this is a rough, eyeball-accurate starting point, maybe good to 0.1–0.3 mm. Third, with RF on, a small automated scan runs around that mechanical center, reading the four BPM electrode signals at every point and computing Rx and Ry; the position where both hit zero simultaneously is the electrical center, which is the true origin of the calibration map. The mechanical and electrical centers are almost never exactly the same — manufacturing tolerances and electrode asymmetries mean the point where the signals say "zero" is slightly offset from where things look centered visually, and that offset, even if it's only 0.2 mm, matters because the entire scan grid and every calibration coefficient the FPGA will use is referenced to it. Throughout the scan, the micrometer's job is to independently verify that the wire is actually where the stages claim it is at every single point — if the stage says X = 2.500 mm but the micrometer disagrees, that data point gets flagged.
+
+"""
+gui/screens/screen.py.
+
+Matches screenshot exactly:
+  ┌─ thin header bar ─────────────────────────────────────────────────┐
+  │  MAPPING  ±5 mm · 0.25 mm step · 1681 pts                        │
+  ├─ optional warning banner ─────────────────────────────────────────┤
+  ├─ pyqtgraph scatter plot (fills all remaining space) ──────────────┤
+  │  · grey  dots  = queued (not yet visited)                         │
+  │  · blue  dots  = completed                                        │
+  │  · amber dot   = current position (probe is here now)            │
+  │  · red   ring  = electrical centre                                │
+  │  · dashed lines at x=0, y=0                                      │
+  ├─ progress row ────────────────────────────────────────────────────┤
+  │  423 / 1681  ████████░░░░░░░░░░  18m 22s                         │
+  ├─ coordinate / ratio readout ──────────────────────────────────────┤
+  │  x = +1.250 mm   y = -0.750 mm   Rx = +0.0231   Ry = -0.0114    │
+  ├─ action zone ─────────────────────────────────────────────────────┤
+  │  ▼ (scroll btn)   [START SCAN]  [PAUSE]  [STOP]  [ESTOP]         │
+  └───────────────────────────────────────────────────────────────────┘
+
+Public API
+----------
+screen = MapScreen(on_start=..., on_pause=..., on_stop=...)
+screen.set_app_state(app_state)
+
+screen.load_grid(
+    points            = [(x, y), ...],   # mm, scan order
+    electrical_center = (cx, cy),        # mm
+    range_mm          = 5.0,
+    step_mm           = 0.25,
+    est_secs          = 1440,
+)
+
+# wire from scan_thread:
+scan_thread.scan_point_done.connect(screen.on_scan_point_done)
+scan_thread.scan_finished.connect(screen.on_scan_finished)
+"""
+
+from __future__ import annotations
+import time
+
+from PyQt5.QtWidgets import (
+    QWidget, QVBoxLayout, QHBoxLayout,
+    QPushButton, QLabel, QProgressBar, QFrame, QSizePolicy,
+)
+from PyQt5.QtCore import Qt, pyqtSlot, QTimer
+from PyQt5.QtGui import QFont, QColor
+
+try:
+    import pyqtgraph as pg
+    _HAS_PG = True
+except ImportError:
+    _HAS_PG = False
+
+# ── palette  (matches the screenshot colours exactly) ─────────────────────────
+_BG       = "#111118"
+_SURFACE  = "#18181f"
+_SURFACE2 = "#0e0e14"
+_PANEL    = "#16161d"
+_BORDER   = "#28283a"
+_BORDER2  = "#38384e"
+
+_TEXT     = "#d4d4e0"
+_DIM      = "#6a6a82"
+_HINT     = "#44445a"
+
+_BLUE     = "#5b8dee"   # completed points
+_AMBER    = "#d4a017"   # current point
+_RED      = "#b34a4a"   # electrical centre ring
+_GREEN    = "#4a9e6a"
+_WARN     = "#c8902a"
+_DANGER   = "#c04040"
+
+# pyqtgraph RGB tuples
+_PG_BG     = (14,  14,  20)
+_COL_TODO  = (52,  52,  70,  200)   # RGBA – dim grey queued
+_COL_DONE  = (91,  141, 238, 210)   # RGBA – blue completed
+_COL_CUR   = (212, 160, 23,  255)   # RGBA – amber current
+_COL_CENT  = (179, 74,  74,  255)   # RGBA – red ring centre
+
+
+# ── helpers ───────────────────────────────────────────────────────────────────
+def _lbl(text, color=_DIM, size=10, mono=False):
+    w = QLabel(text)
+    w.setFont(QFont("Consolas" if mono else "Segoe UI", size))
+    w.setStyleSheet(f"color:{color};background:transparent;")
+    return w
+
+
+def _hline():
+    f = QFrame()
+    f.setFrameShape(QFrame.HLine)
+    f.setFixedHeight(1)
+    f.setStyleSheet(f"background:{_BORDER};border:none;")
+    return f
+
+
+def _btn_style(fg, bg, border=None):
+    bd = border or fg
+    return (
+        f"QPushButton{{background:{bg};color:{fg};"
+        f"border:1px solid {bd};padding:5px 16px;"
+        f"font-family:Consolas;font-size:11px;}}"
+        f"QPushButton:hover{{background:{bg}dd;}}"
+        f"QPushButton:pressed{{background:{bg}88;}}"
+        f"QPushButton:disabled{{background:{_SURFACE2};color:{_HINT};"
+        f"border-color:{_BORDER};}}"
+    )
+
+
+# ── header bar ────────────────────────────────────────────────────────────────
+class _HeaderBar(QWidget):
+    """'MAPPING  ±5 mm · 0.25 mm step · 1681 pts'"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedHeight(36)
+        self.setStyleSheet(
+            f"background:{_SURFACE2}; border-bottom:1px solid {_BORDER};"
+        )
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(16, 0, 16, 0)
+        lay.setSpacing(0)
+
+        self._title = QLabel("MAPPING")
+        self._title.setFont(QFont("Consolas", 11, QFont.Bold))
+        self._title.setStyleSheet(f"color:{_TEXT};background:transparent;")
+        lay.addWidget(self._title)
+
+        self._sub = QLabel("")
+        self._sub.setFont(QFont("Consolas", 10))
+        self._sub.setStyleSheet(f"color:{_HINT};background:transparent;")
+        lay.addWidget(self._sub)
+        lay.addStretch()
+
+    def set_params(self, range_mm: float, step_mm: float, n_pts: int):
+        self._sub.setText(
+            f"  ±{range_mm:.0f} mm  ·  {step_mm:.2f} mm step  ·  {n_pts} pts"
+        )
+
+
+# ── zero-crossing warning banner ──────────────────────────────────────────────
+class _WarnBanner(QWidget):
+    def __init__(self, on_continue, on_dismiss, parent=None):
+        super().__init__(parent)
+        self.setFixedHeight(44)
+        self.setStyleSheet(
+            f"background:#1e1508; border:1px solid {_WARN}66;"
+        )
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(14, 0, 10, 0)
+        lay.setSpacing(10)
+
+        lay.addWidget(_lbl("▲", _WARN, 11))
+        msg = _lbl(
+            "Grid does not cross x = 0 — verify electrical centre before proceeding.",
+            _WARN, 10
+        )
+        msg.setWordWrap(True)
+        lay.addWidget(msg, stretch=1)
+
+        for text, cb in [("CONTINUE", on_continue), ("DISMISS", on_dismiss)]:
+            b = QPushButton(text)
+            b.setFont(QFont("Consolas", 10))
+            b.setFixedHeight(26)
+            b.setStyleSheet(
+                f"QPushButton{{background:transparent;color:{_WARN};"
+                f"border:1px solid {_WARN}66;padding:2px 10px;}}"
+                f"QPushButton:pressed{{background:{_WARN}22;}}"
+            )
+            b.clicked.connect(cb)
+            lay.addWidget(b)
+
+
+# ── pyqtgraph scatter plot ────────────────────────────────────────────────────
+class _GridPlot(QWidget):
+    """
+    Scatter plot with four layers:
+      todo   – dim grey, small dots, all queued points
+      done   – blue, slightly larger, completed points
+      cur    – amber, large filled dot, current probe position
+      centre – red hollow ring, electrical centre
+
+    Dashed crosshair at x=0, y=0.
+
+    Performance note: on each update we rebuild the full todo/done arrays.
+    For 1681 points at 5 Hz this is fast enough; for much larger grids
+    consider maintaining numpy arrays and slicing.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._points: list[tuple[float, float]] = []
+        self._elec   : tuple[float, float] = (0.0, 0.0)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+
+        if _HAS_PG:
+            pg.setConfigOptions(antialias=True, background=pg.mkColor(*_PG_BG))
+
+            self._pw = pg.PlotWidget()
+            self._pw.setMouseEnabled(x=True, y=True)   # allow pan/zoom
+            self._pw.showGrid(x=True, y=True, alpha=0.12)
+            self._pw.setAspectLocked(True)              # keep x/y scale equal
+
+            # axis style
+            for name in ("bottom", "left"):
+                ax = self._pw.getAxis(name)
+                ax.setPen(pg.mkPen(color=_BORDER2))
+                ax.setTextPen(pg.mkPen(color=_DIM))
+                ax.label.setFont(QFont("Consolas", 9))
+            self._pw.getAxis("bottom").setLabel("X  (mm)")
+            self._pw.getAxis("left"  ).setLabel("Y  (mm)")
+
+            self._pw.setStyleSheet(
+                f"border:none; background:{_BG};"
+            )
+
+            # ── scatter layers (drawn bottom → top) ──────────────────────────
+            self._s_todo = pg.ScatterPlotItem(
+                size=3,
+                pen=None,
+                brush=pg.mkBrush(*_COL_TODO),
+            )
+            self._s_done = pg.ScatterPlotItem(
+                size=4,
+                pen=None,
+                brush=pg.mkBrush(*_COL_DONE),
+            )
+            self._s_cur = pg.ScatterPlotItem(
+                size=11,
+                pen=pg.mkPen(color=_COL_CUR[:3], width=1.5),
+                brush=pg.mkBrush(*_COL_CUR),
+            )
+            self._s_centre = pg.ScatterPlotItem(
+                size=13,
+                pen=pg.mkPen(color=_COL_CENT[:3], width=2),
+                brush=pg.mkBrush(0, 0, 0, 0),   # hollow
+            )
+
+            for item in (self._s_todo, self._s_done,
+                         self._s_cur, self._s_centre):
+                self._pw.addItem(item)
+
+            # dashed origin crosshair
+            dash = Qt.CustomDashLine
+            self._pw.addLine(
+                x=0,
+                pen=pg.mkPen(color=_BORDER2, style=Qt.DashLine, width=1)
+            )
+            self._pw.addLine(
+                y=0,
+                pen=pg.mkPen(color=_BORDER2, style=Qt.DashLine, width=1)
+            )
+
+            lay.addWidget(self._pw)
+
+        else:
+            fb = QLabel(
+                "pyqtgraph not installed\n\npip install pyqtgraph"
+            )
+            fb.setAlignment(Qt.AlignCenter)
+            fb.setFont(QFont("Consolas", 11))
+            fb.setStyleSheet(
+                f"background:{_SURFACE2};color:{_DIM};"
+                f"border:1px solid {_BORDER};"
+            )
+            lay.addWidget(fb)
+
+        self.setStyleSheet(f"background:{_BG};")
+
+    # ── public ────────────────────────────────────────────────────────────────
+    def load_grid(
+        self,
+        points: list[tuple[float, float]],
+        electrical_center: tuple[float, float] = (0.0, 0.0),
+    ):
+        """
+        Load a fresh grid.  Draws all points as 'queued' (grey).
+        """
+        self._points = list(points)
+        self._elec   = electrical_center
+
+        if not _HAS_PG:
+            return
+
+        xs = [p[0] for p in self._points]
+        ys = [p[1] for p in self._points]
+
+        self._s_todo.setData(xs, ys)
+        self._s_done.setData([], [])
+        self._s_cur .setData([], [])
+
+        cx, cy = electrical_center
+        self._s_centre.setData([cx], [cy])
+
+        # auto-range to fit grid on first load
+        self._pw.autoRange()
+
+    def update_progress(self, idx: int):
+        """
+        Called after each completed scan point.
+        idx = 0-based index of the point that just finished.
+        """
+        if not _HAS_PG or not self._points:
+            return
+
+        done_pts = self._points[:idx]        # everything before idx
+        todo_pts = self._points[idx + 1:]    # everything after idx
+        cur_pt   = self._points[idx] if idx < len(self._points) else None
+
+        # done
+        if done_pts:
+            self._s_done.setData(
+                [p[0] for p in done_pts],
+                [p[1] for p in done_pts],
+            )
+        else:
+            self._s_done.setData([], [])
+
+        # todo
+        if todo_pts:
+            self._s_todo.setData(
+                [p[0] for p in todo_pts],
+                [p[1] for p in todo_pts],
+            )
+        else:
+            self._s_todo.setData([], [])
+
+        # current
+        if cur_pt:
+            self._s_cur.setData([cur_pt[0]], [cur_pt[1]])
+        else:
+            self._s_cur.setData([], [])
+
+
+# ── progress + coord row ──────────────────────────────────────────────────────
+class _BottomStats(QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setStyleSheet(f"background:{_BG};")
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(14, 6, 14, 4)
+        lay.setSpacing(4)
+
+        # progress row
+        prog_row = QHBoxLayout()
+        prog_row.setSpacing(10)
+
+        self._pts_lbl = QLabel("— / —")
+        self._pts_lbl.setFont(QFont("Consolas", 10))
+        self._pts_lbl.setStyleSheet(f"color:{_DIM};background:transparent;")
+        self._pts_lbl.setFixedWidth(80)
+        prog_row.addWidget(self._pts_lbl)
+
+        self._bar = QProgressBar()
+        self._bar.setRange(0, 1000)
+        self._bar.setValue(0)
+        self._bar.setTextVisible(False)
+        self._bar.setFixedHeight(4)
+        self._bar.setStyleSheet(
+            f"QProgressBar{{background:{_SURFACE};border:none;border-radius:2px;}}"
+            f"QProgressBar::chunk{{background:{_BLUE};border-radius:2px;}}"
+        )
+        prog_row.addWidget(self._bar, stretch=1)
+
+        self._time_lbl = QLabel("—")
+        self._time_lbl.setFont(QFont("Consolas", 10))
+        self._time_lbl.setStyleSheet(f"color:{_DIM};background:transparent;")
+        self._time_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self._time_lbl.setFixedWidth(70)
+        prog_row.addWidget(self._time_lbl)
+
+        lay.addLayout(prog_row)
+
+        # coordinate readout
+        self._coord = QLabel("x = —     y = —     Rx = —     Ry = —")
+        self._coord.setFont(QFont("Consolas", 10))
+        self._coord.setStyleSheet(f"color:{_HINT};background:transparent;")
+        lay.addWidget(self._coord)
+
+    def set_range(self, total: int):
+        self._bar.setRange(0, max(total - 1, 1))
+
+    def update(self, done: int, total: int, rem_secs: int,
+               x: float, y: float, rx: float, ry: float):
+        self._pts_lbl.setText(f"{done} / {total}")
+        frac = done / total if total else 0
+        self._bar.setValue(int(frac * self._bar.maximum()))
+        m, s = divmod(rem_secs, 60)
+        self._time_lbl.setText(f"{m}m {s:02d}s")
+        self._coord.setText(
+            f"x = {x:+.3f} mm   y = {y:+.3f} mm   "
+            f"Rx = {rx:+.4f}   Ry = {ry:+.4f}"
+        )
+
+    def mark_complete(self, total: int):
+        self._pts_lbl.setText(f"{total} / {total}")
+        self._bar.setValue(self._bar.maximum())
+        self._time_lbl.setText("complete")
+
+
+# ── action zone ───────────────────────────────────────────────────────────────
+class _ActionZone(QWidget):
+    def __init__(self, on_start, on_pause, on_stop, parent=None):
+        super().__init__(parent)
+        self._on_start = on_start
+        self._on_pause = on_pause
+        self._on_stop  = on_stop
+        self._paused   = False
+
+        self.setFixedHeight(50)
+        self.setStyleSheet(
+            f"background:{_SURFACE2};border-top:1px solid {_BORDER};"
+        )
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(14, 9, 14, 9)
+        lay.setSpacing(8)
+
+        # scroll-to-current button (arrow down icon, toggleable)
+        self._scroll_btn = QPushButton("↓")
+        self._scroll_btn.setFont(QFont("Consolas", 13))
+        self._scroll_btn.setFixedSize(32, 32)
+        self._scroll_btn.setToolTip("Centre view on current point")
+        self._scroll_btn.setStyleSheet(
+            f"QPushButton{{background:{_SURFACE};color:{_DIM};"
+            f"border:1px solid {_BORDER2};border-radius:16px;}}"
+            f"QPushButton:hover{{color:{_TEXT};border-color:{_BLUE}55;}}"
+            f"QPushButton:pressed{{background:{_BORDER2};}}"
+            f"QPushButton:checked{{background:#1a2d52;color:{_BLUE};"
+            f"border-color:{_BLUE};}}"
+        )
+        self._scroll_btn.setCheckable(True)
+        lay.addWidget(self._scroll_btn)
+
+        lay.addSpacing(6)
+
+        # start
+        self._start_btn = QPushButton("START SCAN")
+        self._start_btn.setFont(QFont("Consolas", 11, QFont.Bold))
+        self._start_btn.setFixedHeight(32)
+        self._start_btn.setMinimumWidth(120)
+        self._start_btn.setStyleSheet(_btn_style(_BLUE, "#1a2d52"))
+        self._start_btn.clicked.connect(self._start)
+        lay.addWidget(self._start_btn)
+
+        # pause
+        self._pause_btn = QPushButton("PAUSE")
+        self._pause_btn.setFont(QFont("Consolas", 11))
+        self._pause_btn.setFixedHeight(32)
+        self._pause_btn.setMinimumWidth(80)
+        self._pause_btn.setEnabled(False)
+        self._pause_btn.setStyleSheet(
+            _btn_style(_HINT, _SURFACE2, _BORDER)
+        )
+        self._pause_btn.clicked.connect(self._pause)
+        lay.addWidget(self._pause_btn)
+
+        # stop
+        self._stop_btn = QPushButton("STOP")
+        self._stop_btn.setFont(QFont("Consolas", 11))
+        self._stop_btn.setFixedHeight(32)
+        self._stop_btn.setMinimumWidth(70)
+        self._stop_btn.setEnabled(False)
+        self._stop_btn.setStyleSheet(
+            _btn_style(_HINT, _SURFACE2, _BORDER)
+        )
+        self._stop_btn.clicked.connect(self._stop)
+        lay.addWidget(self._stop_btn)
+
+        lay.addStretch()
+
+        # emergency stop
+        estop = QPushButton("■  EMERGENCY STOP")
+        estop.setFont(QFont("Consolas", 11))
+        estop.setFixedHeight(32)
+        estop.setMinimumWidth(160)
+        estop.setStyleSheet(_btn_style(_DANGER, "#200a0a"))
+        lay.addWidget(estop)
+        self._estop = estop
+
+    # ── handlers ─────────────────────────────────────────────────────────────
+    def _start(self):
+        self._start_btn.setEnabled(False)
+        self._start_btn.setStyleSheet(
+            _btn_style(_HINT, _SURFACE2, _BORDER)
+        )
+        self._pause_btn.setEnabled(True)
+        self._pause_btn.setStyleSheet(_btn_style(_WARN, "#2a1f08"))
+        self._stop_btn.setEnabled(True)
+        self._stop_btn.setStyleSheet(_btn_style(_DANGER, "#2a1010"))
+        self._on_start()
+
+    def _pause(self):
+        self._paused = not self._paused
+        if self._paused:
+            self._pause_btn.setText("RESUME")
+            self._pause_btn.setStyleSheet(_btn_style(_GREEN, "#0e2218"))
+        else:
+            self._pause_btn.setText("PAUSE")
+            self._pause_btn.setStyleSheet(_btn_style(_WARN, "#2a1f08"))
+        self._on_pause()
+
+    def _stop(self):
+        self._paused = False
+        self._pause_btn.setText("PAUSE")
+        self._start_btn.setEnabled(True)
+        self._start_btn.setStyleSheet(_btn_style(_BLUE, "#1a2d52"))
+        self._pause_btn.setEnabled(False)
+        self._pause_btn.setStyleSheet(_btn_style(_HINT, _SURFACE2, _BORDER))
+        self._stop_btn.setEnabled(False)
+        self._stop_btn.setStyleSheet(_btn_style(_HINT, _SURFACE2, _BORDER))
+        self._on_stop()
+
+    def mark_complete(self):
+        self._start_btn.setText("SCAN COMPLETE  ✓")
+        self._start_btn.setEnabled(False)
+        self._start_btn.setStyleSheet(_btn_style(_GREEN, "#0e2218"))
+        self._pause_btn.setEnabled(False)
+        self._pause_btn.setStyleSheet(_btn_style(_HINT, _SURFACE2, _BORDER))
+        self._stop_btn.setEnabled(False)
+        self._stop_btn.setStyleSheet(_btn_style(_HINT, _SURFACE2, _BORDER))
+
+    def connect_estop(self, cb):
+        self._estop.clicked.connect(cb)
+
+    @property
+    def auto_scroll(self) -> bool:
+        return self._scroll_btn.isChecked()
+
+
+# ── main screen widget ────────────────────────────────────────────────────────
+class MapScreen(QWidget):
+    """
+    Full mapping screen.  Drop-in replacement for the previous version.
+
+    Usage
+    -----
+    screen = MapScreen(
+        on_start = scan_thread.start_scan,
+        on_pause = scan_thread.pause_scan,
+        on_stop  = scan_thread.stop_scan,
+    )
+    screen.set_app_state(app_state)
+
+    # after grid is generated:
+    screen.load_grid(points, electrical_center=(cx, cy),
+                     range_mm=5.0, step_mm=0.25, est_secs=1440)
+
+    # wire signals:
+    scan_thread.scan_point_done.connect(screen.on_scan_point_done)
+    scan_thread.scan_finished.connect(screen.on_scan_finished)
+    """
+
+    def __init__(self, on_start, on_pause, on_stop, parent=None):
+        super().__init__(parent)
+        self._on_start  = on_start
+        self._on_pause  = on_pause
+        self._on_stop   = on_stop
+        self._app_state = None
+        self._total     = 0
+        self._t0: float | None = None
+        self._build_ui()
+
+    # ── construction ─────────────────────────────────────────────────────────
+    def _build_ui(self):
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        # header
+        self._header = _HeaderBar()
+        root.addWidget(self._header)
+
+        # warning banner (hidden until zero-crossing check fires)
+        self._banner = _WarnBanner(
+            on_continue = self._dismiss_banner,
+            on_dismiss  = self._dismiss_banner,
+        )
+        self._banner.hide()
+        root.addWidget(self._banner)
+
+        # plot — takes all remaining vertical space
+        self._plot = _GridPlot()
+        root.addWidget(self._plot, stretch=1)
+
+        root.addWidget(_hline())
+
+        # progress + coords
+        self._stats = _BottomStats()
+        root.addWidget(self._stats)
+
+        # action zone
+        self._az = _ActionZone(
+            on_start = self._start,
+            on_pause = self._on_pause,
+            on_stop  = self._stop,
+        )
+        root.addWidget(self._az)
+
+        self.setStyleSheet(f"background:{_BG};")
+
+    # ── public API ────────────────────────────────────────────────────────────
+    def set_app_state(self, app_state):
+        self._app_state = app_state
+
+    def load_grid(
+        self,
+        points: list[tuple[float, float]],
+        electrical_center: tuple[float, float] = (0.0, 0.0),
+        range_mm: float = 5.0,
+        step_mm:  float = 0.25,
+        est_secs: int   = 0,
+    ):
+        """
+        Call once the scan grid has been generated.
+        Populates the scatter plot and header stats.
+        Also shows the zero-crossing warning if appropriate.
+        """
+        self._total = len(points)
+        self._stats.set_range(self._total)
+        self._header.set_params(range_mm, step_mm, self._total)
+        self._plot.load_grid(points, electrical_center)
+
+        if points:
+            xs = [p[0] for p in points]
+            ys = [p[1] for p in points]
+            crosses_x = min(xs) <= 0.0 <= max(xs)
+            crosses_y = min(ys) <= 0.0 <= max(ys)
+            if not crosses_x or not crosses_y:
+                self._banner.show()
+
+    # ── scan_thread slots ─────────────────────────────────────────────────────
+    @pyqtSlot(int, float, float, float, float)
+    def on_scan_point_done(self, idx: int,
+                           x: float, y: float,
+                           rx: float, ry: float):
+        self._plot.update_progress(idx)
+
+        done = idx + 1
+        rem  = 0
+        if self._t0 and done > 1:
+            elapsed = time.monotonic() - self._t0
+            rem     = int((elapsed / done) * (self._total - done))
+
+        self._stats.update(done, self._total, rem, x, y, rx, ry)
+
+        # auto-scroll: re-centre the view on the current point
+        if _HAS_PG and self._az.auto_scroll and self._plot._points:
+            self._plot._pw.setXRange(x - 1.5, x + 1.5, padding=0)
+            self._plot._pw.setYRange(y - 1.5, y + 1.5, padding=0)
+
+    @pyqtSlot()
+    def on_scan_finished(self):
+        self._az.mark_complete()
+        self._stats.mark_complete(self._total)
+        if self._app_state:
+            self._app_state.step_scan_done = True
+
+    # ── internal ─────────────────────────────────────────────────────────────
+    def _start(self):
+        self._t0 = time.monotonic()
+        self._on_start()
+
+    def _stop(self):
+        self._t0 = None
+        self._on_stop()
+
+    def _dismiss_banner(self):
+        self._banner.hide()
